@@ -43,6 +43,146 @@ public class GostOracleTests
         Assert.Equal("000740000728", info.Bin);
         Assert.Equal("NCALayer", info.CommonName);
     }
+
+    [Fact]
+    public void CoSigning_real_NCA_manifest_preserves_original_signature_and_timestamp()
+    {
+        var key = SigningKey.Load(TestKeys.CreateGostPfx(), TestKeys.Password);
+        byte[] coSigned = CmsSigner.Sign(key, Manifest, attached: true);
+
+        var sd = SignedData.GetInstance(Org.BouncyCastle.Asn1.Cms.ContentInfo.GetInstance(Asn1Object.FromByteArray(coSigned)).Content);
+        Assert.Equal(2, sd.SignerInfos.Count);
+        Assert.Equal(2, sd.Certificates.Count);
+
+        var origSd = SignedData.GetInstance(Org.BouncyCastle.Asn1.Cms.ContentInfo.GetInstance(Asn1Object.FromByteArray(Manifest)).Content);
+        Assert.Equal(
+            ((Asn1OctetString)origSd.EncapContentInfo.Content).GetOctets(),
+            ((Asn1OctetString)sd.EncapContentInfo.Content).GetOctets());
+
+        var results = CmsVerifier.VerifyAll(coSigned);
+        Assert.Equal(2, results.Count);
+        Assert.All(results, r => Assert.True(r.IsValid, r.Error));
+        Assert.Contains(results, r => r.Signer!.SubjectDN.ToString().Contains("NCALayer", StringComparison.Ordinal) && r.TimestampTime != null);
+        Assert.Contains(results, r => CertificateInfo.From(r.Signer!).Bin == "180340012345");
+    }
+
+    [Fact]
+    public void CoSigning_detached_does_not_unwrap_existing_cms()
+    {
+        var key = SigningKey.Load(TestKeys.CreateGostPfx(), TestKeys.Password);
+        byte[] signed = CmsSigner.Sign(key, Manifest, attached: false);
+
+        var sd = SignedData.GetInstance(Org.BouncyCastle.Asn1.Cms.ContentInfo.GetInstance(Asn1Object.FromByteArray(signed)).Content);
+        Assert.Single(sd.SignerInfos);
+        Assert.Null(sd.EncapContentInfo.Content);
+        Assert.True(CmsVerifier.Verify(signed, Manifest).IsValid);
+    }
+
+    [Fact]
+    public async Task CoSigning_with_timestamp_stamps_only_target_signer_and_preserves_existing()
+    {
+        var key = SigningKey.Load(TestKeys.CreateGostPfx(), TestKeys.Password);
+        byte[] coSigned = CmsSigner.Sign(key, Manifest, attached: true);
+        byte[] stamped = await CmsSigner.AddTimestampAsync(coSigned, new TestTimestampAuthority(), targetSigner: key.Certificate);
+
+        var origSd = SignedData.GetInstance(Org.BouncyCastle.Asn1.Cms.ContentInfo.GetInstance(Asn1Object.FromByteArray(Manifest)).Content);
+        var origSigner = Org.BouncyCastle.Asn1.Cms.SignerInfo.GetInstance(origSd.SignerInfos[0]);
+
+        var sd = SignedData.GetInstance(Org.BouncyCastle.Asn1.Cms.ContentInfo.GetInstance(Asn1Object.FromByteArray(stamped)).Content);
+        Assert.Equal(2, sd.SignerInfos.Count);
+
+        var ncaSigner = sd.SignerInfos.Cast<Asn1Encodable>()
+            .Select(Org.BouncyCastle.Asn1.Cms.SignerInfo.GetInstance)
+            .Single(si => si.Signature.GetOctets().AsSpan().SequenceEqual(origSigner.Signature.GetOctets()));
+        Assert.Equal(origSigner.UnsignedAttrs.GetEncoded(Asn1Encodable.Der), ncaSigner.UnsignedAttrs.GetEncoded(Asn1Encodable.Der));
+
+        var results = CmsVerifier.VerifyAll(stamped);
+        Assert.Equal(2, results.Count);
+        Assert.All(results, r =>
+        {
+            Assert.True(r.IsValid, r.Error);
+            Assert.NotNull(r.TimestampTime);
+        });
+    }
+
+    [Fact]
+    public async Task AddTimestampAsync_throws_when_target_signer_not_found()
+    {
+        var otherKey = SigningKey.Load(TestKeys.CreateRsaPfx(), TestKeys.Password);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            CmsSigner.AddTimestampAsync(Manifest, new TestTimestampAuthority(), targetSigner: otherKey.Certificate));
+    }
+
+    [Fact]
+    public async Task CoSigning_same_certificate_with_timestamp_stamps_new_signer_without_duplicating_old()
+    {
+        var key = SigningKey.Load(TestKeys.CreateGostPfx(), TestKeys.Password);
+        var tsa = new TestTimestampAuthority();
+
+        byte[] first = CmsSigner.Sign(key, Encoding.UTF8.GetBytes("document"), attached: true);
+        byte[] firstStamped = await CmsSigner.AddTimestampAsync(first, tsa, targetSigner: key.Certificate);
+
+        byte[] second = CmsSigner.Sign(key, firstStamped, attached: true);
+        byte[] secondStamped = await CmsSigner.AddTimestampAsync(second, tsa, targetSigner: key.Certificate);
+
+        var sd = SignedData.GetInstance(Org.BouncyCastle.Asn1.Cms.ContentInfo.GetInstance(Asn1Object.FromByteArray(secondStamped)).Content);
+        Assert.Equal(2, sd.SignerInfos.Count);
+        Assert.Single(sd.Certificates);
+
+        foreach (var siObj in sd.SignerInfos)
+        {
+            var si = Org.BouncyCastle.Asn1.Cms.SignerInfo.GetInstance(siObj);
+            int tsCount = si.UnsignedAttrs.Cast<Asn1Encodable>()
+                .Select(Org.BouncyCastle.Asn1.Cms.Attribute.GetInstance)
+                .Count(a => a.AttrType.Equals(Org.BouncyCastle.Asn1.Pkcs.PkcsObjectIdentifiers.IdAASignatureTimeStampToken));
+            Assert.Equal(1, tsCount);
+        }
+
+        var results = CmsVerifier.VerifyAll(secondStamped);
+        Assert.Equal(2, results.Count);
+        Assert.All(results, r =>
+        {
+            Assert.True(r.IsValid, r.Error);
+            Assert.NotNull(r.TimestampTime);
+        });
+    }
+
+    [Fact]
+    public void CoSigning_mixed_gost_and_rsa_verifies_all_and_detects_tampered_signer()
+    {
+        var gostKey = SigningKey.Load(TestKeys.CreateGostPfx(), TestKeys.Password);
+        var rsaKey = SigningKey.Load(TestKeys.CreateRsaPfx(), TestKeys.Password);
+
+        byte[] gostCms = CmsSigner.Sign(gostKey, Encoding.UTF8.GetBytes("mixed signers"), attached: true);
+        byte[] coSigned = CmsSigner.Sign(rsaKey, gostCms, attached: true);
+
+        var sd = SignedData.GetInstance(Org.BouncyCastle.Asn1.Cms.ContentInfo.GetInstance(Asn1Object.FromByteArray(coSigned)).Content);
+        Assert.Equal(2, sd.DigestAlgorithms.Count);
+        Assert.Equal(2, sd.Certificates.Count);
+        Assert.Equal(2, sd.SignerInfos.Count);
+
+        var results = CmsVerifier.VerifyAll(coSigned);
+        Assert.Equal(2, results.Count);
+        Assert.All(results, r => Assert.True(r.IsValid, r.Error));
+
+        // Tamper with the first SignerInfo's signature bytes and ensure VerifyAll catches it.
+        var origFirst = Org.BouncyCastle.Asn1.Cms.SignerInfo.GetInstance(sd.SignerInfos[0]);
+        byte[] badSig = origFirst.Signature.GetOctets();
+        badSig[0] ^= 0xFF;
+        var tamperedFirst = new Org.BouncyCastle.Asn1.Cms.SignerInfo(
+            origFirst.SignerID, origFirst.DigestAlgorithm, origFirst.SignedAttrs,
+            origFirst.SignatureAlgorithm, new DerOctetString(badSig), origFirst.UnsignedAttrs);
+        var tamperedSd = new SignedData(
+            sd.DigestAlgorithms, sd.EncapContentInfo, sd.Certificates, sd.CRLs,
+            new DerSet(new Asn1EncodableVector { tamperedFirst, sd.SignerInfos[1] }));
+        byte[] tamperedCms = new Org.BouncyCastle.Asn1.Cms.ContentInfo(
+            Org.BouncyCastle.Asn1.Pkcs.PkcsObjectIdentifiers.SignedData, tamperedSd).GetEncoded(Asn1Encodable.Der);
+
+        var tamperedResults = CmsVerifier.VerifyAll(tamperedCms);
+        Assert.Equal(2, tamperedResults.Count);
+        Assert.Equal(1, tamperedResults.Count(r => r.IsValid));
+        Assert.Equal(1, tamperedResults.Count(r => !r.IsValid));
+    }
 }
 
 public class GostKeyTests

@@ -39,8 +39,9 @@ public class NcaProtocolHandler
     }
 
     /// <summary>CAdES-BES → CAdES-T when requested.</summary>
-    private async Task<string> FinishCmsAsync(byte[] cms, bool timestamp, CancellationToken ct) =>
-        Convert.ToBase64String(timestamp ? await CmsSigner.AddTimestampAsync(cms, _tsa, ct) : cms);
+    private async Task<string> FinishCmsAsync(byte[] cms, bool timestamp, CancellationToken ct,
+        Org.BouncyCastle.X509.X509Certificate? targetSigner = null) =>
+        Convert.ToBase64String(timestamp ? await CmsSigner.AddTimestampAsync(cms, _tsa, ct, targetSigner) : cms);
 
     public async Task<string> HandleAsync(string requestJson, string origin, CancellationToken ct)
     {
@@ -128,7 +129,7 @@ public class NcaProtocolHandler
                 bool tsa = _vault.GetSettings().UseTimestamp;
 
                 return await SignAsync(origin, method, new LocText(() => Strings.Request_SignCms), new LocText(() => DescribeBinary(data)), usage, ct,
-                    key => FinishCmsAsync(CmsSigner.Sign(key, data, attached), tsa, ct));
+                    key => FinishCmsAsync(CmsSigner.Sign(key, data, attached), tsa, ct, key.Certificate));
             }
 
             case "createCAdESFromBase64Hash":
@@ -278,7 +279,7 @@ public class NcaProtocolHandler
 
             byte[] bytes = decode ? Convert.FromBase64String(item) : Encoding.UTF8.GetBytes(item);
             byte[] cms = digested ? CmsSigner.SignDigest(result.Key, bytes) : CmsSigner.Sign(result.Key, bytes, encapsulate);
-            signed.Add(await FinishCmsAsync(cms, timestamp, ct));
+            signed.Add(await FinishCmsAsync(cms, timestamp, ct, result.Key.Certificate));
         }
 
         _vault.MarkKeyUsed(result.SelectedKey.Id);
